@@ -1,9 +1,9 @@
-// main.ts — nonogram solver for make.fun nonogram-solver-01-run-20261202.
+// main.ts — nonogram solver v2 for make.fun nonogram-solver-01-run-20261202.
 //
 // Plain JavaScript in a .ts file (Node 22 type-stripping, erasable syntax
 // only). Node built-ins only, no installs, no network, no wall clock.
 //
-// Algorithm, from first principles:
+// Algorithm, from first principles (v1 + loopy belief propagation):
 //   1. Exact line solving. For one line (a row or a column) with a clue
 //      (block lengths) and some cells already known, two dynamic programs
 //      over the line decide, for every cell, whether it can be filled and
@@ -15,17 +15,26 @@
 //   2. Propagation. Lines are re-solved whenever a crossing cell changes,
 //      until no line changes anything (fixpoint) or a line has no placement
 //      at all (contradiction).
-//   3. Search. When propagation stalls with unknown cells left, pick the
-//      undecided line with the fewest feasible placements (counted by a
-//      capped counting DP), and branch on its placements, propagating after
-//      each. When a line has too many placements to enumerate, branch on a
-//      single cell of that line instead, trying the more likely value
-//      first (likelihood from the counting DP's per-cell fill counts).
-//   4. Probing. At shallow depths, every unknown cell is tried both
+//   3. Belief propagation. Each line is also a factor over its cells. A
+//      weighted log-space forward/backward DP over a line, fed with the
+//      log-odds messages the crossing lines sent into each cell, computes
+//      that line's marginal log-odds per cell; the message the line sends
+//      back to a cell is its marginal minus the message that cell sent
+//      in (the cavity). Messages are damped and swept in fixed row-major
+//      order until they stop moving or a fixed sweep cap is hit. BP only
+//      guides: every cell it suggests is still confirmed by exact line
+//      solving and propagation, and a wrong suggestion is undone by
+//      ordinary backtracking, so BP can never corrupt a valid grid.
+//   4. Search. When propagation stalls with unknown cells left, BP runs
+//      (warm-started from the parent node's messages, refreshed every
+//      few depths) and the search branches on one cell: by default the
+//      most biased unknown cell (decimation), most likely value first.
+//      A failed branch is undone by backtracking exactly as in v1.
+//   5. Probing. At shallow depths, every unknown cell is tried both
 //      ways with propagation; a value that contradicts forces the other.
 //      Probing is bounded by its own work cap per call, so it can never
 //      eat the whole instance budget.
-//   5. Budgets are counted in work units (one DP pass over one line),
+//   6. Budgets are counted in work units (one DP pass over one line),
 //      never in wall-clock time, so two executions write identical bytes.
 //      If a budget is exhausted on an instance, the entry falls back to a
 //      best-effort completion of the propagated grid (still a valid-format
@@ -36,6 +45,49 @@
 const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
+
+// Tunables (the profile driver may override these through the returned
+// CFG object; the shipped defaults are the calibrated values).
+const CFG = {
+  // Branch strategy: 'bp' (belief-propagation cell branching) or 'v1'
+  // (v1 line-placement branching).
+  branch: 'bp',
+  // BP cell pick: 'decimate' (most biased cell) or 'failfirst' (cell
+  // closest to 0.5).
+  bpPick: 'decimate',
+  // BP sweeps at a cold start (all messages zero) and at a warm start
+  // (messages inherited from the parent node).
+  bpSweepsCold: 12,
+  bpSweepsWarm: 6,
+  // Stop sweeping when no message moves by more than this (log-odds).
+  bpEps: 0.02,
+  // Damping: new message = (1 - bpDamp) * computed + bpDamp * old.
+  bpDamp: 0.5,
+  // Messages are clamped to +/- this (log-odds) so one line can never
+  // claim certainty beyond 1 - 1e-13.
+  bpClamp: 30,
+  // Re-run BP only when depth is a multiple of this; shallower nodes
+  // reuse the nearest ancestor's beliefs (they are guidance only).
+  // Calibrated: 8 keeps the practice set at 9/10 in ~26 s; 4 is slower
+  // (~42 s) for the same solves, 16 is barely faster but explodes the
+  // node count on hard instances (stale beliefs -> more backtracking).
+  bpRefresh: 8,
+};
+
+// log(exp(a) + exp(b)), stable; -Infinity is the log of zero. When one
+// term dominates by more than e^30 the sum is the larger term.
+function logaddexp(a, b) {
+  if (a === -Infinity) return b;
+  if (b === -Infinity) return a;
+  if (a < b) {
+    const t = a;
+    a = b;
+    b = t;
+  }
+  const d = a - b;
+  if (d > 30) return a;
+  return a + Math.log1p(Math.exp(-d));
+}
 
 // Counting cap: placement counts above this are treated as "this many".
 const COUNT_CAP = 1000000;
@@ -49,15 +101,16 @@ const MAX_DEPTH = 2000;
 const PROBE_DEPTH = 0;
 const PROBE_WORK = 100000;
 
-// Work budgets, in DP passes over one line (see header). Calibrated by
-// measurement on the practice set plus drawn extra sets; the whole set
-// must stay far below the 60 s wall on 1 CPU. Per-instance budget is
-// deliberately modest: the 60-70 tier does not solve within any budget
-// that keeps the set under the wall, so a hopeless instance must fail
-// fast rather than burn the set's whole wall (a run past the wall earns
-// nothing on any instance).
-const WORK_PER_INSTANCE = 200000;
-const WORK_TOTAL = 2000000;
+// Work budgets, in DP passes over one line (see header). A weighted BP
+// line DP costs 4 units (it is several times an exact line solve).
+// Calibrated by measurement on the practice set plus drawn extra sets;
+// the whole set must stay far below the 60 s wall on 1 CPU. The
+// per-instance budget is set so a 60-70 instance that BP decimation can
+// solve (~250k units on practice i007) fits with headroom, while a
+// hopeless instance still fails fast instead of burning the set's wall
+// (a run past the wall earns nothing on any instance).
+const WORK_PER_INSTANCE = 600000;
+const WORK_TOTAL = 6000000;
 
 let work = 0;
 const BUDGET = { budget: true };
@@ -90,6 +143,26 @@ class Solver {
     this.unkCol = new Int32Array(W);
     this.workLimit = WORK_TOTAL;
     this.probeLimit = 0;
+    // Belief-propagation scratch and state. LF/LB are the weighted
+    // log-space forward/backward tables for one line; prefLam holds the
+    // prefix sums of a line's incoming log-odds; logP0/logP1 accumulate
+    // the per-cell empty/filled log-weights; margOut receives the
+    // marginal log-odds of one line. msgR/msgC are the row/column
+    // factor-to-cell message log-odds for the whole grid (warm-started
+    // down the search tree); belief is their sum per cell.
+    const LS = (this.maxN + 1) * this.stride;
+    this.LF = new Float64Array(LS);
+    this.LB = new Float64Array(LS);
+    this.prefLam = new Float64Array(this.maxN + 1);
+    this.logP0 = new Float64Array(this.maxN);
+    this.logP1 = new Float64Array(this.maxN);
+    this.lamArr = new Float64Array(this.maxN);
+    this.margOut = new Float64Array(this.maxN);
+    this.msgR = new Float64Array(W * H);
+    this.msgC = new Float64Array(W * H);
+    this.belief = new Float64Array(W * H);
+    this.bpCold = true;
+    this.stats = { nodes: 0, bpRuns: 0, bpSweeps: 0, bpCells: 0 };
   }
 
   prefixSums(cells) {
@@ -499,22 +572,304 @@ class Solver {
     }
   }
 
+  // Weighted line marginals (the BP factor computation). cells: Int8Array
+  // (UNKNOWN/FILLED/EMPTY), clue: number[], lam: per-cell log-odds the
+  // crossing lines sent in (0 for known cells; known cells are hard
+  // constraints, as in analyze). Fills this.margOut[p] with the line's
+  // marginal log-odds log(P(filled)/P(empty)) for every cell p, where the
+  // weight of a placement is the product over its cells of exp(lam) for
+  // filled cells and 1 for empty cells. Returns the log of the total
+  // weight, or -Infinity when no placement fits the known cells.
+  // Log-space forward/backward DP, same recurrences as analyze/countTables
+  // with the block weights folded in through the prefix sums of lam.
+  weightedMarginals(cells, clue, lam) {
+    this.tick();
+    this.tick();
+    this.tick();
+    this.tick();
+    const n = cells.length;
+    const k = clue.length;
+    const S = this.stride;
+    const LF = this.LF;
+    const LB = this.LB;
+    const pref = this.prefLam;
+    const logP0 = this.logP0;
+    const logP1 = this.logP1;
+    const out = this.margOut;
+    this.prefixSums(cells);
+    const ep = this.ep;
+    pref[0] = 0;
+    for (let p = 0; p < n; p++) pref[p + 1] = pref[p] + (cells[p] === UNKNOWN ? lam[p] : 0);
+    const NEG = -Infinity;
+    for (let i = 0; i <= n; i++) {
+      for (let j = 0; j <= k; j++) {
+        LF[i * S + j] = NEG;
+        LB[i * S + j] = NEG;
+      }
+    }
+    // Forward: LF[i][j] = log weight of placing the first j blocks in
+    // the first i cells (cells past the last block empty).
+    LF[0] = 0;
+    for (let i = 1; i <= n; i++) LF[i * S] = cells[i - 1] !== FILLED ? LF[(i - 1) * S] : NEG;
+    for (let j = 1; j <= k; j++) {
+      const b = clue[j - 1];
+      for (let i = 1; i <= n; i++) {
+        let v = cells[i - 1] !== FILLED ? LF[(i - 1) * S + j] : NEG;
+        if (i >= b && ep[i] - ep[i - b] === 0) {
+          let pre;
+          if (i - b === 0) pre = j === 1 ? 0 : NEG;
+          else pre = cells[i - b - 1] !== FILLED ? LF[(i - b - 1) * S + (j - 1)] : NEG;
+          if (pre !== NEG) v = logaddexp(v, pre + (pref[i] - pref[i - b]));
+        }
+        LF[i * S + j] = v;
+      }
+    }
+    const total = LF[n * S + k];
+    if (total === NEG) return NEG;
+    // Backward: LB[i][j] = log weight of placing blocks j.. in cells i...
+    LB[n * S + k] = 0;
+    for (let i = n - 1; i >= 0; i--) LB[i * S + k] = cells[i] !== FILLED ? LB[(i + 1) * S + k] : NEG;
+    for (let j = k - 1; j >= 0; j--) {
+      const b = clue[j];
+      for (let i = n - 1; i >= 0; i--) {
+        let v = cells[i] !== FILLED ? LB[(i + 1) * S + j] : NEG;
+        if (i + b <= n && ep[i + b] - ep[i] === 0) {
+          let suf;
+          if (i + b === n) suf = j + 1 === k ? 0 : NEG;
+          else suf = cells[i + b] !== FILLED ? LB[(i + b + 1) * S + (j + 1)] : NEG;
+          if (suf !== NEG) v = logaddexp(v, suf + (pref[i + b] - pref[i]));
+        }
+        LB[i * S + j] = v;
+      }
+    }
+    // Marginals. Empty: prefix before p plus suffix after p. Filled:
+    // every block placement covering p, fanned out over its cells.
+    for (let p = 0; p < n; p++) {
+      logP0[p] = NEG;
+      logP1[p] = NEG;
+      for (let j = 0; j <= k; j++) {
+        const a = LF[p * S + j];
+        const b2 = LB[(p + 1) * S + j];
+        if (a !== NEG && b2 !== NEG) logP0[p] = logaddexp(logP0[p], a + b2);
+      }
+    }
+    for (let j = 0; j < k; j++) {
+      const b = clue[j];
+      for (let s = 0; s + b <= n; s++) {
+        if (ep[s + b] - ep[s] !== 0) continue;
+        if (s === 0) {
+          if (j !== 0) continue;
+        } else if (cells[s - 1] === FILLED) continue;
+        if (s + b === n) {
+          if (j + 1 !== k) continue;
+        } else if (cells[s + b] === FILLED) continue;
+        const pre = s === 0 ? 0 : LF[(s - 1) * S + j];
+        if (pre === NEG) continue;
+        const suf = s + b === n ? 0 : LB[(s + b + 1) * S + (j + 1)];
+        if (suf === NEG) continue;
+        const term = pre + (pref[s + b] - pref[s]) + suf;
+        for (let p = s; p < s + b; p++) logP1[p] = logaddexp(logP1[p], term);
+      }
+    }
+    for (let p = 0; p < n; p++) {
+      if (cells[p] === FILLED) out[p] = Infinity;
+      else if (cells[p] === EMPTY) out[p] = -Infinity;
+      else out[p] = logP1[p] - logP0[p];
+    }
+    return total;
+  }
+
+  // One belief-propagation run over the grid at its current (propagated)
+  // state. Sweeps rows then columns in fixed order; each line's outgoing
+  // messages are its marginal log-odds minus the incoming log-odds from
+  // the crossing lines (the cavity), damped and clamped. Warm-started
+  // from this.msgR/msgC (the parent node's messages) unless this.bpCold.
+  // Fills this.belief with the summed log-odds per unknown cell.
+  runBP(grid) {
+    const W = this.W;
+    const H = this.H;
+    const cells = this.cells;
+    const lam = this.lamArr;
+    const msgR = this.msgR;
+    const msgC = this.msgC;
+    const belief = this.belief;
+    const clamp = CFG.bpClamp;
+    const damp = CFG.bpDamp;
+    const maxSweeps = this.bpCold ? CFG.bpSweepsCold : CFG.bpSweepsWarm;
+    let sweeps = 0;
+    for (let sw = 0; sw < maxSweeps; sw++) {
+      sweeps++;
+      let maxDelta = 0;
+      for (let y = 0; y < H; y++) {
+        const n = this.extractLine(grid, true, y, cells);
+        let unk = false;
+        for (let p = 0; p < n; p++) {
+          if (cells[p] === UNKNOWN) {
+            unk = true;
+            break;
+          }
+        }
+        if (!unk) continue;
+        const base = y * W;
+        for (let p = 0; p < n; p++) lam[p] = cells[p] === UNKNOWN ? msgC[base + p] : 0;
+        if (this.weightedMarginals(cells.subarray(0, n), this.rowClues[y], lam) === -Infinity) continue;
+        const m = this.margOut;
+        for (let p = 0; p < n; p++) {
+          if (cells[p] !== UNKNOWN) continue;
+          let nm = m[p] - lam[p];
+          if (nm > clamp) nm = clamp;
+          else if (nm < -clamp) nm = -clamp;
+          const old = msgR[base + p];
+          const upd = old + (1 - damp) * (nm - old);
+          const d = upd > old ? upd - old : old - upd;
+          if (d > maxDelta) maxDelta = d;
+          msgR[base + p] = upd;
+        }
+      }
+      for (let x = 0; x < W; x++) {
+        const n = this.extractLine(grid, false, x, cells);
+        let unk = false;
+        for (let p = 0; p < n; p++) {
+          if (cells[p] === UNKNOWN) {
+            unk = true;
+            break;
+          }
+        }
+        if (!unk) continue;
+        for (let p = 0; p < n; p++) lam[p] = cells[p] === UNKNOWN ? msgR[p * W + x] : 0;
+        if (this.weightedMarginals(cells.subarray(0, n), this.colClues[x], lam) === -Infinity) continue;
+        const m = this.margOut;
+        for (let p = 0; p < n; p++) {
+          if (cells[p] !== UNKNOWN) continue;
+          let nm = m[p] - lam[p];
+          if (nm > clamp) nm = clamp;
+          else if (nm < -clamp) nm = -clamp;
+          const at = p * W + x;
+          const old = msgC[at];
+          const upd = old + (1 - damp) * (nm - old);
+          const d = upd > old ? upd - old : old - upd;
+          if (d > maxDelta) maxDelta = d;
+          msgC[at] = upd;
+        }
+      }
+      if (maxDelta < CFG.bpEps) break;
+    }
+    for (let i = 0; i < W * H; i++) belief[i] = grid[i] === UNKNOWN ? msgR[i] + msgC[i] : 0;
+    this.bpCold = false;
+    this.stats.bpRuns++;
+    this.stats.bpSweeps += sweeps;
+  }
+
+  // Full verification of a grid against every clue (no DP, just block
+  // lengths). Needed because propagate skips lines with no unknown cells
+  // without re-checking them: a branch that fills a line's last unknown
+  // cell with a clue-breaking value would otherwise be returned as
+  // solved. Called only when propagate claims 'solved'.
+  verifyGrid(grid) {
+    const W = this.W;
+    const H = this.H;
+    for (let y = 0; y < H; y++) {
+      const clue = this.rowClues[y];
+      let bi = 0;
+      let run = 0;
+      for (let x = 0; x < W; x++) {
+        if (grid[y * W + x] === FILLED) run++;
+        else if (run > 0) {
+          if (bi >= clue.length || clue[bi] !== run) return false;
+          bi++;
+          run = 0;
+        }
+      }
+      if (run > 0) {
+        if (bi >= clue.length || clue[bi] !== run) return false;
+        bi++;
+      }
+      if (bi !== clue.length) return false;
+    }
+    for (let x = 0; x < W; x++) {
+      const clue = this.colClues[x];
+      let bi = 0;
+      let run = 0;
+      for (let y = 0; y < H; y++) {
+        if (grid[y * W + x] === FILLED) run++;
+        else if (run > 0) {
+          if (bi >= clue.length || clue[bi] !== run) return false;
+          bi++;
+          run = 0;
+        }
+      }
+      if (run > 0) {
+        if (bi >= clue.length || clue[bi] !== run) return false;
+        bi++;
+      }
+      if (bi !== clue.length) return false;
+    }
+    return true;
+  }
+
   // Depth-first search. Returns a solved grid, or null when no placement
   // of the remaining unknowns satisfies the clues. Throws BUDGET.
   // dirty: the lines propagate should start from (null = every line).
   search(grid, depth, dirty) {
+    this.stats.nodes++;
     let st = this.propagate(grid, dirty);
     if (st === 'contradiction') return null;
-    if (st === 'solved') return grid;
+    if (st === 'solved') return this.verifyGrid(grid) ? grid : null;
     if (depth >= MAX_DEPTH) throw BUDGET;
     if (depth <= PROBE_DEPTH) {
       if (this.probe(grid) === 'contradiction') return null;
       st = this.propagate(grid, null);
       if (st === 'contradiction') return null;
-      if (st === 'solved') return grid;
+      if (st === 'solved') return this.verifyGrid(grid) ? grid : null;
     }
     const W = this.W;
     const H = this.H;
+    if (CFG.branch === 'bp') {
+      // BP-guided single-cell branch. Messages are saved on entry and
+      // restored on exit, so a child warm-starts from this node's
+      // messages and a sibling is never polluted by a failed child.
+      const saveR = this.msgR.slice();
+      const saveC = this.msgC.slice();
+      try {
+        if (depth % CFG.bpRefresh === 0) this.runBP(grid);
+        const belief = this.belief;
+        let pick = -1;
+        let pickScore = CFG.bpPick === 'decimate' ? -Infinity : Infinity;
+        let pickBelief = 0;
+        for (let at = 0; at < W * H; at++) {
+          if (grid[at] !== UNKNOWN) continue;
+          const b = belief[at];
+          const s = b < 0 ? -b : b;
+          if (CFG.bpPick === 'decimate') {
+            if (s > pickScore) {
+              pickScore = s;
+              pick = at;
+              pickBelief = b;
+            }
+          } else if (s < pickScore) {
+            pickScore = s;
+            pick = at;
+            pickBelief = b;
+          }
+        }
+        if (pick < 0) return null;
+        this.stats.bpCells++;
+        const y = (pick / W) | 0;
+        const x = pick - y * W;
+        const order = pickBelief >= 0 ? [FILLED, EMPTY] : [EMPTY, FILLED];
+        const childDirty = [y, H + x];
+        for (const v of order) {
+          const g2 = grid.slice();
+          g2[pick] = v;
+          const r = this.search(g2, depth + 1, childDirty);
+          if (r) return r;
+        }
+        return null;
+      } finally {
+        this.msgR.set(saveR);
+        this.msgC.set(saveC);
+      }
+    }
     const cells = this.cells;
     // Shortlist the undecided lines with the fewest unknown cells, then
     // count placements only for those and branch on the smallest count.
@@ -658,18 +1013,26 @@ class Solver {
   solve() {
     const grid = new Int8Array(this.W * this.H);
     this.workLimit = work + WORK_PER_INSTANCE;
+    this.stats.workStart = work;
     try {
       const r = this.search(grid, 0, null);
-      if (r) return r;
+      if (r) {
+        this.stats.solvedBySearch = true;
+        this.stats.workEnd = work;
+        return r;
+      }
     } catch (e) {
       if (e !== BUDGET) throw e;
     }
+    this.stats.solvedBySearch = false;
     try {
       return this.greedyComplete(grid);
     } catch (e) {
       if (e !== BUDGET) throw e;
       for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) grid[i] = EMPTY;
       return grid;
+    } finally {
+      this.stats.workEnd = work;
     }
   }
 }
